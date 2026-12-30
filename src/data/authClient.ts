@@ -2,23 +2,25 @@ import { CorporateRole, UserSession } from '../types';
 
 let inMemoryAuthToken: string | null = null;
 
-export function getAuthHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    'X-Requested-With': 'meta-app',
-  };
+export async function authFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {}
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set('X-Requested-With', 'meta-app');
   if (inMemoryAuthToken) {
-    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+    headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
   }
-  return headers;
+  return fetch(input, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
 }
 
-export function setInMemoryAuthToken(token: string | null): void {
-  inMemoryAuthToken = token;
-}
-
-export async function loginWithEmailAndRole(
-  email: string,
-  role: CorporateRole
+export async function loginWithRoleAndPassword(
+  role: CorporateRole,
+  password: string
 ): Promise<UserSession> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
@@ -27,7 +29,7 @@ export async function loginWithEmailAndRole(
       'Content-Type': 'application/json',
       'X-Requested-With': 'meta-app',
     },
-    body: JSON.stringify({ email, role }),
+    body: JSON.stringify({ role, password }),
   });
 
   const data = (await res.json().catch(() => ({}))) as {
@@ -46,11 +48,7 @@ export async function loginWithEmailAndRole(
 
 export async function fetchCurrentSession(): Promise<UserSession | null> {
   try {
-    const res = await fetch('/api/auth/me', {
-      method: 'GET',
-      credentials: 'include',
-      headers: getAuthHeaders(),
-    });
+    const res = await authFetch('/api/auth/me', { method: 'GET' });
     if (!res.ok) return null;
     const data = (await res.json().catch(() => ({}))) as {
       session?: UserSession | null;

@@ -16,7 +16,7 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { CorporateRole } from '../types';
-import { isMetaCorporateEmail, normalizeEmail } from '../utils/format';
+import { isAuthorizedAccessEmail, normalizeEmail } from '../utils/format';
 
 const app = initializeApp(firebaseConfig);
 
@@ -26,7 +26,6 @@ export const auth = getAuth(app);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
-  hd: 'meta.com.ar',
   prompt: 'select_account',
 });
 
@@ -88,7 +87,6 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Startup connection check (never writes)
 export async function testConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -98,21 +96,36 @@ export async function testConnection(): Promise<boolean> {
       console.error('Please check your Firebase configuration (client is offline).');
       return false;
     }
-    // Permission-denied or not-found still confirms server reachability
     return true;
   }
 }
 
-void testConnection();
+export async function authFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {}
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set('X-Requested-With', 'meta-app');
+  const currentUser = auth.currentUser;
+  if (currentUser) {
+    const idToken = await currentUser.getIdToken();
+    headers.set('Authorization', `Bearer ${idToken}`);
+  }
+  return fetch(input, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
+}
 
 export async function signInWithMetaGoogle(): Promise<User> {
   const credential = await signInWithPopup(auth, googleProvider);
   const user = credential.user;
   const email = normalizeEmail(user.email || '');
-  if (!email || !isMetaCorporateEmail(email) || !user.emailVerified) {
+  if (!email || !isAuthorizedAccessEmail(email) || !user.emailVerified) {
     await signOut(auth);
     throw new Error(
-      'Acceso restringido: solo se admiten cuentas corporativas verificadas con dominio @meta.com.ar.'
+      'Cuenta no autorizada. Ingresá con tu correo corporativo verificado @meta.com.ar.'
     );
   }
   return user;

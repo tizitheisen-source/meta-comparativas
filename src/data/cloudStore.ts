@@ -8,7 +8,7 @@ import {
   ResumenSaldosDatabaseState,
   SourceDatabaseState,
 } from '../types';
-import { getAuthHeaders } from './authClient';
+import { authFetch } from './authClient';
 
 export type CloudBaseId =
   | 'compartida'
@@ -46,6 +46,13 @@ export interface CloudSnapshotBundle {
   lastUpdatedAtIso: string | null;
 }
 
+interface VersionEntry {
+  id: string;
+  version: number;
+  updatedByEmail: string;
+  updatedAt: string;
+}
+
 const appliedBaseVersions = new Map<CloudBaseId, number>();
 const appliedConfigVersions = new Map<CloudConfigId, number>();
 let writeChain: Promise<void> = Promise.resolve();
@@ -59,12 +66,10 @@ function enqueueWrite(task: () => Promise<void>): Promise<void> {
 }
 
 async function putBase(baseId: CloudBaseId, data: unknown): Promise<void> {
-  const res = await fetch(`/api/store/bases/${encodeURIComponent(baseId)}`, {
+  const res = await authFetch(`/api/store/bases/${encodeURIComponent(baseId)}`, {
     method: 'PUT',
-    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
     body: JSON.stringify({ data }),
   });
@@ -82,12 +87,10 @@ async function putBase(baseId: CloudBaseId, data: unknown): Promise<void> {
 }
 
 async function putConfig(configId: CloudConfigId, data: unknown): Promise<void> {
-  const res = await fetch(`/api/store/config/${encodeURIComponent(configId)}`, {
+  const res = await authFetch(`/api/store/config/${encodeURIComponent(configId)}`, {
     method: 'PUT',
-    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
     body: JSON.stringify({ data }),
   });
@@ -111,10 +114,8 @@ export const cloudStore = {
   },
 
   async fetchAllCloud(): Promise<CloudSnapshotBundle> {
-    const res = await fetch('/api/store/snapshot', {
+    const res = await authFetch('/api/store/snapshot', {
       method: 'GET',
-      credentials: 'include',
-      headers: getAuthHeaders(),
     });
     if (!res.ok) {
       const payload = (await res.json().catch(() => ({}))) as { error?: string };
@@ -151,35 +152,35 @@ export const cloudStore = {
     onConfigsChanged: (updates: CloudConfigUpdateMap, updatedByEmail: string, configId: CloudConfigId) => void;
     onError: (err: unknown) => void;
   }): () => void {
-    const es = new EventSource('/api/store/events', { withCredentials: true });
+    let active = true;
+    let checking = false;
 
-    es.onmessage = (event) => {
-      if (!event.data) return;
-      let msg: {
-        type?: 'base' | 'config';
-        id?: string;
-        version?: number;
-        updatedByEmail?: string;
-      };
+    const checkVersions = async () => {
+      if (!active || checking || document.visibilityState === 'hidden') return;
+      checking = true;
       try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
+        const res = await authFetch('/api/store/versions', { method: 'GET' });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          bases?: VersionEntry[];
+          configs?: VersionEntry[];
+        };
 
-      if (msg.type === 'base' && msg.id && typeof msg.version === 'number') {
-        const baseId = msg.id as CloudBaseId;
-        const known = appliedBaseVersions.get(baseId) ?? 0;
-        if (msg.version <= known) return;
-        appliedBaseVersions.set(baseId, msg.version);
+        for (const item of data.bases || []) {
+          if (!active) return;
+          const baseId = item.id as CloudBaseId;
+          const known = appliedBaseVersions.get(baseId) ?? 0;
+          if (item.version <= known) continue;
+          appliedBaseVersions.set(baseId, item.version);
 
-        void fetch(`/api/store/bases/${encodeURIComponent(baseId)}`, {
-          method: 'GET',
-          credentials: 'include',
-          headers: getAuthHeaders(),
-        })
-          .then(async (r) => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          try {
+            const r = await authFetch(`/api/store/bases/${encodeURIComponent(baseId)}`, {
+              method: 'GET',
+            });
+            if (!r.ok) {
+              appliedBaseVersions.set(baseId, known);
+              continue;
+            }
             const env = (await r.json()) as {
               data?: unknown;
               updatedByEmail?: string;
@@ -188,33 +189,34 @@ export const cloudStore = {
             if (typeof env.version === 'number') {
               appliedBaseVersions.set(baseId, env.version);
             }
-            if (env.data !== undefined) {
+            if (active && env.data !== undefined) {
               callbacks.onBasesChanged(
                 { [baseId]: env.data } as CloudBaseUpdateMap,
-                env.updatedByEmail || msg.updatedByEmail || '',
+                env.updatedByEmail || item.updatedByEmail || '',
                 baseId
               );
             }
-          })
-          .catch((err) => {
+          } catch (err) {
             appliedBaseVersions.set(baseId, known);
-            callbacks.onError(err);
-          });
-      }
+            if (active) callbacks.onError(err);
+          }
+        }
 
-      if (msg.type === 'config' && msg.id && typeof msg.version === 'number') {
-        const configId = msg.id as CloudConfigId;
-        const known = appliedConfigVersions.get(configId) ?? 0;
-        if (msg.version <= known) return;
-        appliedConfigVersions.set(configId, msg.version);
+        for (const item of data.configs || []) {
+          if (!active) return;
+          const configId = item.id as CloudConfigId;
+          const known = appliedConfigVersions.get(configId) ?? 0;
+          if (item.version <= known) continue;
+          appliedConfigVersions.set(configId, item.version);
 
-        void fetch(`/api/store/config/${encodeURIComponent(configId)}`, {
-          method: 'GET',
-          credentials: 'include',
-          headers: getAuthHeaders(),
-        })
-          .then(async (r) => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          try {
+            const r = await authFetch(`/api/store/config/${encodeURIComponent(configId)}`, {
+              method: 'GET',
+            });
+            if (!r.ok) {
+              appliedConfigVersions.set(configId, known);
+              continue;
+            }
             const env = (await r.json()) as {
               data?: unknown;
               updatedByEmail?: string;
@@ -223,27 +225,42 @@ export const cloudStore = {
             if (typeof env.version === 'number') {
               appliedConfigVersions.set(configId, env.version);
             }
-            if (env.data !== undefined) {
+            if (active && env.data !== undefined) {
               callbacks.onConfigsChanged(
                 { [configId]: env.data } as CloudConfigUpdateMap,
-                env.updatedByEmail || msg.updatedByEmail || '',
+                env.updatedByEmail || item.updatedByEmail || '',
                 configId
               );
             }
-          })
-          .catch((err) => {
+          } catch (err) {
             appliedConfigVersions.set(configId, known);
-            callbacks.onError(err);
-          });
+            if (active) callbacks.onError(err);
+          }
+        }
+      } catch {
+        // Silent transient network skip; next check or focus event will retry
+      } finally {
+        checking = false;
       }
     };
 
-    es.onerror = () => {
-      // Browser EventSource reconnects automatically; do not flood console or flip offline permanently
+    const onFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkVersions();
+      }
     };
 
+    window.addEventListener('focus', onFocusOrVisibility);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
+    const intervalId = window.setInterval(() => {
+      void checkVersions();
+    }, 20000);
+
     return () => {
-      es.close();
+      active = false;
+      window.removeEventListener('focus', onFocusOrVisibility);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
+      window.clearInterval(intervalId);
     };
   },
 

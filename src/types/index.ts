@@ -1,4 +1,4 @@
-export type CorporateRole = 'Ejecutivo' | 'Licitaciones' | 'Ventas' | 'Comercial';
+export type CorporateRole = 'Administrador' | 'Ejecutivo' | 'Licitaciones' | 'Ventas' | 'Comercial';
 
 export type UserSession = {
   email: string;

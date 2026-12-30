@@ -1,13 +1,8 @@
 import { FormEvent, useState } from 'react';
-import { Mail, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { CorporateRole, UserSession } from '../types';
-import {
-  CORPORATE_ROLES,
-  isBasicEmailValid,
-  isMetaCorporateEmail,
-  normalizeEmail,
-} from '../utils/format';
-import { loginWithEmailAndRole } from '../data/authClient';
+import { CORPORATE_ROLES } from '../utils/format';
+import { loginWithRoleAndPassword } from '../data/authClient';
 import { MetaLogo } from './MetaLogo';
 
 interface LoginScreenProps {
@@ -17,35 +12,28 @@ interface LoginScreenProps {
 const LOGIN_IMAGE_URL = '/src/assets/images/meta_corporate_login_1798464028561.jpg';
 
 export function LoginScreen({ onLoginSuccess }: LoginScreenProps) {
-  const [emailInput, setEmailInput] = useState('');
   const [selectedRole, setSelectedRole] = useState<CorporateRole | ''>('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const normalized = normalizeEmail(emailInput);
-
-    if (!normalized || !isBasicEmailValid(normalized)) {
-      setError('Ingresá un correo electrónico válido.');
-      return;
-    }
-
-    if (!isMetaCorporateEmail(normalized)) {
-      setError('Ingresá un correo corporativo con dominio @meta.com.ar.');
-      return;
-    }
-
     if (!selectedRole) {
-      setError('Seleccioná tu rol corporativo antes de continuar.');
+      setError('Seleccioná un rol para ingresar.');
+      return;
+    }
+    if (!password.trim()) {
+      setError('Ingresá la contraseña.');
       return;
     }
 
     setError(null);
     setLoading(true);
     try {
-      const session = await loginWithEmailAndRole(normalized, selectedRole);
+      const session = await loginWithRoleAndPassword(selectedRole, password);
       onLoginSuccess(session);
     } catch (err) {
       setError(
@@ -88,9 +76,9 @@ export function LoginScreen({ onLoginSuccess }: LoginScreenProps) {
               ante laboratorios para el equipo de Droguería META.
             </p>
             <div className="pt-4 border-t border-white/15 flex items-center gap-4 text-[11px] font-mono uppercase tracking-[0.08em] text-white/70">
-              <span>Acceso corporativo</span>
+              <span>Acceso por rol</span>
               <span aria-hidden="true" className="text-[#82C31A]">·</span>
-              <span>@meta.com.ar</span>
+              <span>Base compartida</span>
               <span aria-hidden="true" className="text-[#82C31A]">·</span>
               <span>Confidencial</span>
             </div>
@@ -115,45 +103,17 @@ export function LoginScreen({ onLoginSuccess }: LoginScreenProps) {
                 Iniciar sesión
               </h2>
               <p className="text-sm text-[#566885] mt-1.5 leading-relaxed">
-                Ingresá con tu correo corporativo y seleccioná tu rol para acceder al panel.
+                Seleccioná tu rol e ingresá la contraseña para acceder al panel.
               </p>
             </div>
 
             <form onSubmit={handleSubmit} noValidate className="space-y-4">
               <div>
                 <label
-                  htmlFor="login-email"
-                  className="block text-sm font-semibold text-[#162C56] mb-1.5"
-                >
-                  Correo corporativo
-                </label>
-                <div className="relative">
-                  <Mail
-                    className="w-4 h-4 text-[#566885] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="login-email"
-                    type="email"
-                    autoComplete="email"
-                    value={emailInput}
-                    disabled={loading}
-                    onChange={(e) => {
-                      setEmailInput(e.target.value);
-                      if (error) setError(null);
-                    }}
-                    placeholder="nombre@meta.com.ar"
-                    className="w-full h-11 pl-10 pr-3.5 text-sm bg-[#FAFCFE] border border-[#D8E2EC] rounded-lg text-[#162C56] placeholder:text-[#566885]/60 focus:outline-none focus:ring-2 focus:ring-[#0070B8]/25 focus:border-[#0070B8] transition-colors"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label
                   htmlFor="login-role"
                   className="block text-sm font-semibold text-[#162C56] mb-1.5"
                 >
-                  Rol corporativo
+                  Rol
                 </label>
                 <select
                   id="login-role"
@@ -172,6 +132,46 @@ export function LoginScreen({ onLoginSuccess }: LoginScreenProps) {
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="login-password"
+                  className="block text-sm font-semibold text-[#162C56] mb-1.5"
+                >
+                  Contraseña
+                </label>
+                <div className="relative">
+                  <Lock
+                    className="w-4 h-4 text-[#566885] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={password}
+                    disabled={loading}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    placeholder="Ingresá la contraseña"
+                    className="w-full h-11 pl-10 pr-10 text-sm bg-[#FAFCFE] border border-[#D8E2EC] rounded-lg text-[#162C56] placeholder:text-[#566885]/60 focus:outline-none focus:ring-2 focus:ring-[#0070B8]/25 focus:border-[#0070B8] transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Ocultar contraseña' : 'Ver contraseña'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#566885] hover:text-[#162C56] cursor-pointer"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
 
               {error && (
@@ -195,8 +195,8 @@ export function LoginScreen({ onLoginSuccess }: LoginScreenProps) {
           </div>
 
           <p className="mt-5 text-xs text-[#566885] text-center leading-relaxed">
-            Bases vigentes sincronizadas en el servidor compartido para todos los usuarios{' '}
-            <strong className="font-semibold text-[#162C56]">@meta.com.ar</strong>.
+            Bases vigentes sincronizadas en la nube para todos los roles de{' '}
+            <strong className="font-semibold text-[#162C56]">Droguería META</strong>.
           </p>
         </div>
       </div>

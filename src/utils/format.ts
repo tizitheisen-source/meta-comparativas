@@ -1,8 +1,18 @@
-export const ADMIN_EMAILS = ['ttheisen@meta.com.ar', 'licitaciones@meta.com.ar'] as const;
+export const ADMIN_EMAILS = [
+  'ttheisen@meta.com.ar',
+  'licitaciones@meta.com.ar',
+  'tizitheisen@gmail.com',
+] as const;
 
 export const CORPORATE_EMAIL_REGEX = /^[^@\s]+@meta\.com\.ar$/;
 
-export const CORPORATE_ROLES = ['Ejecutivo', 'Licitaciones', 'Ventas', 'Comercial'] as const;
+export const CORPORATE_ROLES = [
+  'Administrador',
+  'Ejecutivo',
+  'Licitaciones',
+  'Ventas',
+  'Comercial',
+] as const;
 
 export const MONTH_NAMES: Record<number, string> = {
   1: 'Enero',
@@ -49,6 +59,10 @@ export function isMetaCorporateEmail(email: string): boolean {
 export function isAdminEmail(email: string): boolean {
   const normalized = normalizeEmail(email);
   return (ADMIN_EMAILS as readonly string[]).includes(normalized);
+}
+
+export function isAuthorizedAccessEmail(email: string): boolean {
+  return isMetaCorporateEmail(email) || isAdminEmail(email);
 }
 
 /**

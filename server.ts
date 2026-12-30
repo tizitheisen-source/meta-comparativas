@@ -1,10 +1,32 @@
 import 'dotenv/config';
-import express, { NextFunction, Request, Response } from 'express';
-import crypto from 'crypto';
+import express, { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  AuthRequest,
+  extractSessionFromRequest,
+  requireAuth,
+  requireCsrfGuard,
+  RoleSessionPayload,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  signSessionToken,
+  verifyRolePassword,
+} from './src/middleware/auth.ts';
+import { getRoleAccountSpec, upsertUser } from './src/db/users.ts';
+import {
+  getAllSharedSnapshot,
+  getAllVersions,
+  getRecentHistoryLog,
+  getSharedBase,
+  getSharedConfig,
+  saveSharedBase,
+  saveSharedConfig,
+  StoredBaseEnvelope,
+} from './src/db/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,203 +39,51 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
-// === Shared Corporate Auth (Correo @meta.com.ar + Rol) ===
-const ADMIN_EMAILS = new Set(['ttheisen@meta.com.ar', 'licitaciones@meta.com.ar']);
-const CORPORATE_EMAIL_REGEX = /^[^@\s]+@meta\.com\.ar$/;
-const ALLOWED_ROLES = new Set(['Ejecutivo', 'Licitaciones', 'Ventas', 'Comercial']);
-const SESSION_COOKIE_NAME = 'meta_session';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const SESSION_SECRET =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-
-interface ServerSession {
-  email: string;
-  role: 'Ejecutivo' | 'Licitaciones' | 'Ventas' | 'Comercial';
-  isAdmin: boolean;
-  loginAt: string;
-  exp: number;
-}
-
-function normalizeEmail(raw: string): string {
-  return raw.trim().toLowerCase();
-}
-
-function signSession(session: ServerSession): string {
-  const payload = Buffer.from(JSON.stringify(session), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-function verifySessionToken(token: string | undefined | null): ServerSession | null {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [payload, sig] = parts;
-  if (!payload || !sig) return null;
-
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-
-  const sigBuf = Buffer.from(sig, 'utf8');
-  const expBuf = Buffer.from(expectedSig, 'utf8');
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(payload, 'base64url').toString('utf8')
-    ) as ServerSession;
-    if (
-      !parsed ||
-      typeof parsed.email !== 'string' ||
-      !CORPORATE_EMAIL_REGEX.test(parsed.email) ||
-      typeof parsed.role !== 'string' ||
-      !ALLOWED_ROLES.has(parsed.role) ||
-      typeof parsed.exp !== 'number' ||
-      parsed.exp < Date.now()
-    ) {
-      return null;
-    }
-    return {
-      ...parsed,
-      isAdmin: ADMIN_EMAILS.has(parsed.email),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function readCookie(req: Request, name: string): string | null {
-  const header = req.headers.cookie;
-  if (!header) return null;
-  const pairs = header.split(';');
-  for (const pair of pairs) {
-    const idx = pair.indexOf('=');
-    if (idx === -1) continue;
-    const key = pair.slice(0, idx).trim();
-    if (key === name) {
-      return decodeURIComponent(pair.slice(idx + 1).trim());
-    }
-  }
-  return null;
-}
-
-function extractSessionFromRequest(req: Request): ServerSession | null {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const bearer = authHeader.slice(7).trim();
-    const verified = verifySessionToken(bearer);
-    if (verified) return verified;
-  }
-  const cookieToken = readCookie(req, SESSION_COOKIE_NAME);
-  return verifySessionToken(cookieToken);
-}
-
-function isSameOriginOrCustomHeader(req: Request): boolean {
-  if (req.headers['x-requested-with'] === 'meta-app') return true;
-  const origin = req.headers.origin;
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim();
-  if (!origin || !host) return false;
-  try {
-    return new URL(origin).host === host;
-  } catch {
-    return false;
-  }
-}
-
-function requireSession(req: Request, res: Response, next: NextFunction): void {
-  const session = extractSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({ error: 'Iniciá sesión con tu correo y rol para continuar.' });
-    return;
-  }
-  (req as Request & { userSession: ServerSession }).userSession = session;
-  next();
-}
-
-function requireCsrfGuard(req: Request, res: Response, next: NextFunction): void {
-  if (!isSameOriginOrCustomHeader(req)) {
-    res.status(403).json({ error: 'Origen de solicitud no permitido.' });
-    return;
-  }
-  next();
-}
-
-// === Shared File-Backed Server Store (Cross-Device Sync + SSE) ===
-const DATA_DIR = path.resolve(__dirname, '.data');
-const BASES_DIR = path.resolve(DATA_DIR, 'bases');
-const CONFIG_DIR = path.resolve(DATA_DIR, 'config');
-
 const OPERATIONAL_BASE_IDS = new Set(['compartida', 'listaPrecios', 'resumenSaldos']);
 const ADMIN_BASE_IDS = new Set(['osfa', 'osfaV2', 'dadse', 'cotizador', 'marcas']);
 const ALL_BASE_IDS = new Set([...OPERATIONAL_BASE_IDS, ...ADMIN_BASE_IDS]);
 const ALL_CONFIG_IDS = new Set(['equivalences', 'rentaMinima', 'rentaMinimaRules']);
 
-interface StoredEnvelope {
-  id: string;
-  version: number;
-  updatedByEmail: string;
-  updatedAt: string;
-  data: unknown;
+// Lightweight in-memory failed login rate limit per IP
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const MAX_FAILED_ATTEMPTS = 20;
+const failedLoginMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = failedLoginMap.get(ip);
+  if (!entry || entry.resetAt <= now) return true;
+  return entry.count < MAX_FAILED_ATTEMPTS;
 }
 
-function ensureDataDirs(): void {
-  fs.mkdirSync(BASES_DIR, { recursive: true });
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-}
-
-function resolveSafeJsonPath(baseDir: string, id: string): string | null {
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null;
-  const resolved = path.resolve(baseDir, `${id}.json`);
-  if (!resolved.startsWith(baseDir + path.sep)) return null;
-  return resolved;
-}
-
-function readEnvelope(baseDir: string, id: string): StoredEnvelope | null {
-  const filePath = resolveSafeJsonPath(baseDir, id);
-  if (!filePath || !fs.existsSync(filePath)) return null;
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    return JSON.parse(raw) as StoredEnvelope;
-  } catch (err) {
-    console.error(`[store] Error leyendo ${id}:`, err);
-    return null;
+function recordFailedLogin(ip: string): void {
+  const now = Date.now();
+  const entry = failedLoginMap.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    failedLoginMap.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
   }
 }
 
-function writeEnvelopeAtomic(baseDir: string, id: string, envelope: StoredEnvelope): void {
-  const filePath = resolveSafeJsonPath(baseDir, id);
-  if (!filePath) throw new Error('Identificador de base inválido.');
-  ensureDataDirs();
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(envelope), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+function clearFailedLogin(ip: string): void {
+  failedLoginMap.delete(ip);
 }
 
-const sseClients = new Set<Response>();
-
-function broadcastStoreEvent(event: {
-  type: 'base' | 'config';
-  id: string;
-  version: number;
-  updatedByEmail: string;
-  updatedAt: string;
-}): void {
-  const line = `data: ${JSON.stringify(event)}\n\n`;
-  for (const client of sseClients) {
-    try {
-      client.write(line);
-    } catch {
-      sseClients.delete(client);
-    }
+function sendJsonCompressed(req: Request, res: Response, payload: unknown): void {
+  const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (jsonBuf.length > 4096 && acceptEncoding.includes('gzip')) {
+    const gz = zlib.gzipSync(jsonBuf, { level: 6 });
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', String(gz.length));
+    res.end(gz);
+    return;
   }
+  res.setHeader('Content-Length', String(jsonBuf.length));
+  res.end(jsonBuf);
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -308,39 +178,62 @@ Reglas estrictas:
 9. No uses ni recalcules R[%]. Respondé únicamente con JSON válido acorde al esquema.`;
 
 async function startServer() {
-  ensureDataDirs();
   const app = express();
   app.set('trust proxy', 1);
 
   const jsonAi = express.json({ limit: '20mb' });
   const jsonStore = express.json({ limit: '60mb' });
   const jsonAuth = express.json({ limit: '10kb' });
+  const rawBackup = express.raw({
+    type: ['application/gzip', 'application/x-gzip', 'application/octet-stream'],
+    limit: '25mb',
+  });
 
-  // === Auth endpoints (Correo @meta.com.ar + Rol) ===
-  app.post('/api/auth/login', jsonAuth, requireCsrfGuard, (req, res) => {
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email : '';
-    const rawRole = typeof req.body?.role === 'string' ? req.body.role : '';
-    const email = normalizeEmail(rawEmail);
-
-    if (!email || !CORPORATE_EMAIL_REGEX.test(email)) {
-      res.status(400).json({
-        error: 'Ingresá un correo corporativo válido (@meta.com.ar).',
+  // === Role + Generic Password Auth endpoints (no email required) ===
+  app.post('/api/auth/login', requireCsrfGuard, jsonAuth, async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(clientIp)) {
+      res.status(429).json({
+        error: 'Demasiados intentos fallidos. Esperá unos minutos e intentá nuevamente.',
       });
       return;
     }
-    if (!ALLOWED_ROLES.has(rawRole)) {
+
+    const rawRole = typeof req.body?.role === 'string' ? req.body.role.trim() : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const spec = getRoleAccountSpec(rawRole);
+
+    if (!spec) {
       res.status(400).json({ error: 'Seleccioná un rol válido.' });
       return;
     }
 
-    const session: ServerSession = {
-      email,
-      role: rawRole as ServerSession['role'],
-      isAdmin: ADMIN_EMAILS.has(email),
+    if (!verifyRolePassword(rawPassword)) {
+      recordFailedLogin(clientIp);
+      res.status(401).json({ error: 'Contraseña incorrecta.' });
+      return;
+    }
+
+    clearFailedLogin(clientIp);
+
+    try {
+      await upsertUser(spec.uid, spec.role, spec.isAdmin, spec.role);
+    } catch (error) {
+      console.error('[api/auth/login] upsertUser failed:', error);
+      // Continue issuing verified session even if audit row upsert had a transient error?
+      // Fail closed if DB is unavailable:
+      res.status(500).json({ error: 'No se pudo iniciar sesión en la base de datos.' });
+      return;
+    }
+
+    const sessionPayload: RoleSessionPayload = {
+      uid: spec.uid,
+      role: spec.role,
+      isAdmin: spec.isAdmin,
       loginAt: new Date().toISOString(),
       exp: Date.now() + SESSION_TTL_MS,
     };
-    const token = signSession(session);
+    const token = signSessionToken(sessionPayload);
 
     res.setHeader(
       'Set-Cookie',
@@ -349,16 +242,16 @@ async function startServer() {
 
     res.json({
       session: {
-        email: session.email,
-        role: session.role,
-        isAdmin: session.isAdmin,
-        loginAt: session.loginAt,
+        email: sessionPayload.role,
+        role: sessionPayload.role,
+        isAdmin: sessionPayload.isAdmin,
+        loginAt: sessionPayload.loginAt,
       },
       token,
     });
   });
 
-  app.get('/api/auth/me', (req, res) => {
+  app.get('/api/auth/me', (req: Request, res: Response) => {
     const session = extractSessionFromRequest(req);
     if (!session) {
       res.json({ session: null });
@@ -366,16 +259,16 @@ async function startServer() {
     }
     res.json({
       session: {
-        email: session.email,
+        email: session.role,
         role: session.role,
         isAdmin: session.isAdmin,
         loginAt: session.loginAt,
       },
-      token: signSession(session),
+      token: signSessionToken(session),
     });
   });
 
-  app.post('/api/auth/logout', requireCsrfGuard, (_req, res) => {
+  app.post('/api/auth/logout', requireCsrfGuard, (_req: Request, res: Response) => {
     res.setHeader(
       'Set-Cookie',
       `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
@@ -383,267 +276,359 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // === Shared Server Store endpoints ===
-  app.get('/api/store/snapshot', requireSession, (_req, res) => {
-    const bases: Record<string, unknown> = {};
-    const versions: Record<string, number> = {};
-    const existingBaseIds: string[] = [];
-    let latestIso: string | null = null;
-
-    for (const id of ALL_BASE_IDS) {
-      const env = readEnvelope(BASES_DIR, id);
-      if (env) {
-        existingBaseIds.push(id);
-        bases[id] = env.data;
-        versions[`base:${id}`] = env.version;
-        if (!latestIso || env.updatedAt > latestIso) latestIso = env.updatedAt;
-      }
+  // === Shared Cloud SQL Store endpoints ===
+  app.get('/api/store/snapshot', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const snapshot = await getAllSharedSnapshot();
+      sendJsonCompressed(req, res, snapshot);
+    } catch (error) {
+      console.error('[api/store/snapshot]', error);
+      res.status(500).json({ error: 'No se pudo leer la base compartida.' });
     }
-
-    const configs: Record<string, unknown> = {};
-    for (const id of ALL_CONFIG_IDS) {
-      const env = readEnvelope(CONFIG_DIR, id);
-      if (env) {
-        configs[id] = env.data;
-        versions[`config:${id}`] = env.version;
-        if (!latestIso || env.updatedAt > latestIso) latestIso = env.updatedAt;
-      }
-    }
-
-    res.json({ bases, configs, versions, existingBaseIds, lastUpdatedAtIso: latestIso });
   });
 
-  app.get('/api/store/bases/:baseId', requireSession, (req, res) => {
+  app.get('/api/store/versions', requireAuth, async (_req: AuthRequest, res: Response) => {
+    try {
+      const versions = await getAllVersions();
+      res.json(versions);
+    } catch (error) {
+      console.error('[api/store/versions]', error);
+      res.status(500).json({ error: 'No se pudieron consultar las versiones.' });
+    }
+  });
+
+  app.get('/api/store/history', requireAuth, async (_req: AuthRequest, res: Response) => {
+    try {
+      const history = await getRecentHistoryLog(100);
+      res.json({ history });
+    } catch (error) {
+      console.error('[api/store/history]', error);
+      res.status(500).json({ error: 'No se pudo leer el historial de cargas.' });
+    }
+  });
+
+  app.get('/api/store/bases/:baseId', requireAuth, async (req: AuthRequest, res: Response) => {
     const baseId = req.params.baseId;
     if (!ALL_BASE_IDS.has(baseId)) {
       res.status(400).json({ error: 'Base no válida.' });
       return;
     }
-    const env = readEnvelope(BASES_DIR, baseId);
-    if (!env) {
-      res.status(404).json({ error: 'Base no publicada aún.' });
-      return;
-    }
-    res.json(env);
-  });
-
-  app.put('/api/store/bases/:baseId', jsonStore, requireCsrfGuard, requireSession, (req, res) => {
-    const session = (req as Request & { userSession: ServerSession }).userSession;
-    const baseId = req.params.baseId;
-    if (!ALL_BASE_IDS.has(baseId)) {
-      res.status(400).json({ error: 'Base no válida.' });
-      return;
-    }
-    if (ADMIN_BASE_IDS.has(baseId) && !session.isAdmin) {
-      res.status(403).json({
-        error: 'Solo los administradores pueden modificar esta base.',
-      });
-      return;
-    }
-
-    const payload = req.body?.data;
-    if (payload === undefined || payload === null || typeof payload !== 'object') {
-      res.status(400).json({ error: 'Datos de base inválidos.' });
-      return;
-    }
-
-    const prev = readEnvelope(BASES_DIR, baseId);
-    const version = Math.max((prev?.version ?? 0) + 1, Date.now());
-    const updatedAt = new Date().toISOString();
-    const env: StoredEnvelope = {
-      id: baseId,
-      version,
-      updatedByEmail: session.email,
-      updatedAt,
-      data: payload,
-    };
-
     try {
-      writeEnvelopeAtomic(BASES_DIR, baseId, env);
-      broadcastStoreEvent({
-        type: 'base',
-        id: baseId,
-        version,
-        updatedByEmail: session.email,
-        updatedAt,
-      });
-      res.json({ ok: true, version, updatedAt, updatedByEmail: session.email });
-    } catch (err) {
-      console.error(`[api/store/bases/${baseId}]`, err);
-      res.status(500).json({ error: 'No se pudo guardar la base en el servidor.' });
+      const env = await getSharedBase(baseId);
+      if (!env) {
+        res.status(404).json({ error: 'Base no publicada aún.' });
+        return;
+      }
+      sendJsonCompressed(req, res, env);
+    } catch (error) {
+      console.error(`[api/store/bases/${baseId}]`, error);
+      res.status(500).json({ error: 'No se pudo leer la base solicitada.' });
     }
   });
 
-  app.get('/api/store/config/:configId', requireSession, (req, res) => {
-    const configId = req.params.configId;
-    if (!ALL_CONFIG_IDS.has(configId)) {
-      res.status(400).json({ error: 'Configuración no válida.' });
-      return;
-    }
-    const env = readEnvelope(CONFIG_DIR, configId);
-    if (!env) {
-      res.status(404).json({ error: 'Configuración no publicada aún.' });
-      return;
-    }
-    res.json(env);
-  });
+  app.put(
+    '/api/store/bases/:baseId',
+    requireCsrfGuard,
+    requireAuth,
+    jsonStore,
+    async (req: AuthRequest, res: Response) => {
+      const baseId = req.params.baseId;
+      if (!ALL_BASE_IDS.has(baseId)) {
+        res.status(400).json({ error: 'Base no válida.' });
+        return;
+      }
+      if (ADMIN_BASE_IDS.has(baseId) && !req.isAdmin) {
+        res.status(403).json({ error: 'Solo el rol Administrador puede modificar esta base.' });
+        return;
+      }
+      const payload = req.body?.data;
+      if (payload === undefined || payload === null || typeof payload !== 'object') {
+        res.status(400).json({ error: 'Datos de base inválidos.' });
+        return;
+      }
+      const action =
+        typeof req.body?.action === 'string' && req.body.action.trim()
+          ? req.body.action.trim().slice(0, 40)
+          : 'upload';
 
-  app.put('/api/store/config/:configId', jsonStore, requireCsrfGuard, requireSession, (req, res) => {
-    const session = (req as Request & { userSession: ServerSession }).userSession;
-    const configId = req.params.configId;
-    if (!ALL_CONFIG_IDS.has(configId)) {
-      res.status(400).json({ error: 'Configuración no válida.' });
-      return;
-    }
-    if (!session.isAdmin) {
-      res.status(403).json({
-        error: 'Solo los administradores pueden modificar la configuración global.',
-      });
-      return;
-    }
-
-    const payload = req.body?.data;
-    if (payload === undefined) {
-      res.status(400).json({ error: 'Valor de configuración inválido.' });
-      return;
-    }
-
-    const prev = readEnvelope(CONFIG_DIR, configId);
-    const version = Math.max((prev?.version ?? 0) + 1, Date.now());
-    const updatedAt = new Date().toISOString();
-    const env: StoredEnvelope = {
-      id: configId,
-      version,
-      updatedByEmail: session.email,
-      updatedAt,
-      data: payload,
-    };
-
-    try {
-      writeEnvelopeAtomic(CONFIG_DIR, configId, env);
-      broadcastStoreEvent({
-        type: 'config',
-        id: configId,
-        version,
-        updatedByEmail: session.email,
-        updatedAt,
-      });
-      res.json({ ok: true, version, updatedAt, updatedByEmail: session.email });
-    } catch (err) {
-      console.error(`[api/store/config/${configId}]`, err);
-      res.status(500).json({ error: 'No se pudo guardar la configuración en el servidor.' });
-    }
-  });
-
-  app.get('/api/store/events', requireSession, (req, res) => {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders?.();
-    res.write(': connected\n\n');
-
-    sseClients.add(res);
-    const keepAlive = setInterval(() => {
       try {
-        res.write(': ping\n\n');
-      } catch {
-        clearInterval(keepAlive);
-        sseClients.delete(res);
+        const saved = await saveSharedBase(
+          baseId,
+          payload,
+          req.user?.uid ?? null,
+          req.userEmail || 'Usuario',
+          action
+        );
+        res.json({ ok: true, ...saved });
+      } catch (error) {
+        console.error(`[api/store/bases/${baseId}] PUT`, error);
+        res.status(500).json({ error: 'No se pudo guardar la base en el servidor.' });
       }
-    }, 25000);
+    }
+  );
 
-    req.on('close', () => {
-      clearInterval(keepAlive);
-      sseClients.delete(res);
-    });
+  app.get('/api/store/config/:configId', requireAuth, async (req: AuthRequest, res: Response) => {
+    const configId = req.params.configId;
+    if (!ALL_CONFIG_IDS.has(configId)) {
+      res.status(400).json({ error: 'Configuración no válida.' });
+      return;
+    }
+    try {
+      const env = await getSharedConfig(configId);
+      if (!env) {
+        res.status(404).json({ error: 'Configuración no publicada aún.' });
+        return;
+      }
+      res.json(env);
+    } catch (error) {
+      console.error(`[api/store/config/${configId}]`, error);
+      res.status(500).json({ error: 'No se pudo leer la configuración.' });
+    }
   });
 
-  app.post('/api/ai/extract-comparativa', jsonAi, requireCsrfGuard, requireSession, async (req, res) => {
+  app.put(
+    '/api/store/config/:configId',
+    requireCsrfGuard,
+    requireAuth,
+    jsonStore,
+    async (req: AuthRequest, res: Response) => {
+      const configId = req.params.configId;
+      if (!ALL_CONFIG_IDS.has(configId)) {
+        res.status(400).json({ error: 'Configuración no válida.' });
+        return;
+      }
+      if (!req.isAdmin) {
+        res.status(403).json({
+          error: 'Solo el rol Administrador puede modificar la configuración global.',
+        });
+        return;
+      }
+      const payload = req.body?.data;
+      if (payload === undefined) {
+        res.status(400).json({ error: 'Valor de configuración inválido.' });
+        return;
+      }
+      try {
+        const saved = await saveSharedConfig(
+          configId,
+          payload,
+          req.user?.uid ?? null,
+          req.userEmail || 'Administrador'
+        );
+        res.json({ ok: true, ...saved });
+      } catch (error) {
+        console.error(`[api/store/config/${configId}] PUT`, error);
+        res.status(500).json({ error: 'No se pudo guardar la configuración.' });
+      }
+    }
+  );
+
+  // Admin-only compressed full backup download (.json.gz) from Cloud SQL
+  app.get('/api/store/backup', requireAuth, async (req: AuthRequest, res: Response) => {
+    if (!req.isAdmin) {
+      res.status(403).json({
+        error: 'Solo el rol Administrador puede descargar respaldos completos.',
+      });
+      return;
+    }
     try {
-      const { fileName, mimeType, base64Data, textContent } = req.body ?? {};
-      if (!base64Data && !textContent) {
-        res.status(400).json({ error: 'Falta el contenido del archivo a analizar.' });
+      const bases: Record<string, StoredBaseEnvelope> = {};
+      for (const id of ALL_BASE_IDS) {
+        const env = await getSharedBase(id);
+        if (env) bases[id] = env;
+      }
+      const configs: Record<string, StoredBaseEnvelope> = {};
+      for (const id of ALL_CONFIG_IDS) {
+        const env = await getSharedConfig(id);
+        if (env) configs[id] = env;
+      }
+
+      const exportedAt = new Date().toISOString();
+      const archive = {
+        format: 'meta-comparativas-backup-v1',
+        exportedAt,
+        exportedBy: req.userEmail,
+        bases,
+        configs,
+      };
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify(archive), 'utf8'), { level: 6 });
+      const dateStamp = exportedAt.slice(0, 10);
+      res.setHeader('Content-Type', 'application/gzip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="meta-respaldo-bases-${dateStamp}.json.gz"`
+      );
+      res.setHeader('Content-Length', String(gz.length));
+      res.end(gz);
+    } catch (err) {
+      console.error('[api/store/backup]', err);
+      res.status(500).json({ error: 'No se pudo generar el respaldo.' });
+    }
+  });
+
+  // Admin-only full backup restore (.json.gz or .json) into Cloud SQL (auth BEFORE body parsers)
+  app.post(
+    '/api/store/restore',
+    requireCsrfGuard,
+    requireAuth,
+    rawBackup,
+    jsonStore,
+    async (req: AuthRequest, res: Response) => {
+      if (!req.isAdmin) {
+        res.status(403).json({ error: 'Solo el rol Administrador puede restaurar respaldos.' });
         return;
       }
 
-      const inputBlocks: Array<Record<string, unknown>> = [];
+      let parsed: {
+        format?: string;
+        bases?: Record<string, Partial<StoredBaseEnvelope>>;
+        configs?: Record<string, Partial<StoredBaseEnvelope>>;
+      };
 
-      if (base64Data && mimeType) {
-        if (!ALLOWED_MIME_TYPES.has(String(mimeType))) {
-          res.status(400).json({
-            error: `Tipo de archivo no soportado: ${mimeType}. Subí un PDF, imagen (PNG/JPG/WEBP) o planilla Excel/CSV.`,
+      try {
+        if (Buffer.isBuffer(req.body)) {
+          const isGzip = req.body.length >= 2 && req.body[0] === 0x1f && req.body[1] === 0x8b;
+          const rawBuf = isGzip
+            ? zlib.gunzipSync(req.body, { maxOutputLength: 100 * 1024 * 1024 })
+            : req.body;
+          parsed = JSON.parse(rawBuf.toString('utf8'));
+        } else {
+          parsed = req.body;
+        }
+      } catch {
+        res.status(400).json({ error: 'El archivo de respaldo está dañado o no es válido.' });
+        return;
+      }
+
+      if (!parsed || typeof parsed !== 'object' || (!parsed.bases && !parsed.configs)) {
+        res.status(400).json({ error: 'Formato de respaldo no reconocido.' });
+        return;
+      }
+
+      const restoredBases: string[] = [];
+      const restoredConfigs: string[] = [];
+      const uid = req.user?.uid ?? null;
+      const email = req.userEmail || 'Administrador';
+
+      try {
+        if (parsed.bases && typeof parsed.bases === 'object') {
+          for (const [id, rawEnv] of Object.entries(parsed.bases)) {
+            if (!ALL_BASE_IDS.has(id) || !rawEnv || rawEnv.data === undefined) continue;
+            await saveSharedBase(id, rawEnv.data, uid, email, 'restore');
+            restoredBases.push(id);
+          }
+        }
+        if (parsed.configs && typeof parsed.configs === 'object') {
+          for (const [id, rawEnv] of Object.entries(parsed.configs)) {
+            if (!ALL_CONFIG_IDS.has(id) || !rawEnv || rawEnv.data === undefined) continue;
+            await saveSharedConfig(id, rawEnv.data, uid, email);
+            restoredConfigs.push(id);
+          }
+        }
+        res.json({ ok: true, restoredBases, restoredConfigs });
+      } catch (err) {
+        console.error('[api/store/restore]', err);
+        res.status(500).json({ error: 'Error restaurando el respaldo en el servidor.' });
+      }
+    }
+  );
+
+  // === AI Comparative Extraction endpoint ===
+  app.post(
+    '/api/ai/extract-comparativa',
+    requireCsrfGuard,
+    requireAuth,
+    jsonAi,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const { fileName, mimeType, base64Data, textContent } = req.body ?? {};
+        if (!base64Data && !textContent) {
+          res.status(400).json({ error: 'Falta el contenido del archivo a analizar.' });
+          return;
+        }
+
+        const inputBlocks: Array<Record<string, unknown>> = [];
+
+        if (base64Data && mimeType) {
+          if (!ALLOWED_MIME_TYPES.has(String(mimeType))) {
+            res.status(400).json({
+              error: `Tipo de archivo no soportado: ${mimeType}. Subí un PDF, imagen (PNG/JPG/WEBP) o planilla Excel/CSV.`,
+            });
+            return;
+          }
+          const blockType = mimeType === 'application/pdf' ? 'document' : 'image';
+          inputBlocks.push({
+            type: blockType,
+            mime_type: String(mimeType),
+            data: String(base64Data),
+          });
+        }
+
+        if (textContent) {
+          const trimmed = String(textContent).slice(0, 120000);
+          inputBlocks.push({
+            type: 'text',
+            text: `Contenido tabular extraído del archivo "${fileName || 'comparativa'}":\n\n${trimmed}`,
+          });
+        }
+
+        inputBlocks.push({
+          type: 'text',
+          text: `Extraé el encabezado común (fecha de apertura, cliente, proceso) y ÚNICAMENTE los renglones cotizados por Droguería META del archivo "${
+            fileName || 'documento'
+          }". Unificá los precios de cada renglón a la misma unidad de medida que cotizó META ("unidad" o "caja") antes de determinar el oferente ganador y PCIO 1. Ignorá los renglones donde META no cotizó. Devolvé JSON estructurado.`,
+        });
+
+        const ai = getGeminiClient();
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: SYSTEM_INSTRUCTION,
+          input: inputBlocks as never,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: EXTRACTION_SCHEMA,
+          },
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        });
+
+        const rawJson = interaction.output_text?.trim();
+        if (!rawJson) {
+          res.status(502).json({
+            error: 'La IA no devolvió datos legibles para este archivo.',
           });
           return;
         }
-        const blockType = mimeType === 'application/pdf' ? 'document' : 'image';
-        inputBlocks.push({
-          type: blockType,
-          mime_type: String(mimeType),
-          data: String(base64Data),
-        });
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawJson);
+        } catch {
+          const cleaned = rawJson.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+          parsed = JSON.parse(cleaned);
+        }
+
+        res.json(parsed);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Error inesperado al analizar el archivo.';
+        const status =
+          /GEMINI_API_KEY|API_KEY_INVALID|403|PERMISSION_DENIED/i.test(msg)
+            ? 500
+            : /429|RESOURCE_EXHAUSTED/i.test(msg)
+            ? 429
+            : 500;
+        console.error('[api/ai/extract-comparativa]', err);
+        res.status(status).json({ error: msg });
       }
-
-      if (textContent) {
-        const trimmed = String(textContent).slice(0, 120000);
-        inputBlocks.push({
-          type: 'text',
-          text: `Contenido tabular extraído del archivo "${fileName || 'comparativa'}":\n\n${trimmed}`,
-        });
-      }
-
-      inputBlocks.push({
-        type: 'text',
-        text: `Extraé el encabezado común (fecha de apertura, cliente, proceso) y ÚNICAMENTE los renglones cotizados por Droguería META del archivo "${
-          fileName || 'documento'
-        }". Unificá los precios de cada renglón a la misma unidad de medida que cotizó META ("unidad" o "caja") antes de determinar el oferente ganador y PCIO 1. Ignorá los renglones donde META no cotizó. Devolvé JSON estructurado.`,
-      });
-
-      const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: SYSTEM_INSTRUCTION,
-        input: inputBlocks as never,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: EXTRACTION_SCHEMA,
-        },
-        generation_config: { thinking_level: 'low' },
-        store: false,
-      });
-
-      const rawJson = interaction.output_text?.trim();
-      if (!rawJson) {
-        res.status(502).json({
-          error: 'La IA no devolvió datos legibles para este archivo.',
-        });
-        return;
-      }
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawJson);
-      } catch {
-        const cleaned = rawJson.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-        parsed = JSON.parse(cleaned);
-      }
-
-      res.json(parsed);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error inesperado al analizar el archivo.';
-      const status =
-        /GEMINI_API_KEY|API_KEY_INVALID|403|PERMISSION_DENIED/i.test(msg)
-          ? 500
-          : /429|RESOURCE_EXHAUSTED/i.test(msg)
-          ? 429
-          : 500;
-      console.error('[api/ai/extract-comparativa]', err);
-      res.status(status).json({ error: msg });
     }
-  });
+  );
 
-  const isProd = process.env.NODE_ENV === 'production' || fs.existsSync(path.join(__dirname, 'dist', 'index.html')) && process.env.USE_VITE_DEV !== 'true' && process.env.npm_lifecycle_event !== 'dev';
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (fs.existsSync(path.join(__dirname, 'dist', 'index.html')) &&
+      process.env.USE_VITE_DEV !== 'true' &&
+      process.env.npm_lifecycle_event !== 'dev');
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

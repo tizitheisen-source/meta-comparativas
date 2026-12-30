@@ -1,6 +1,7 @@
-import { FormEvent, useState } from 'react';
+import { ChangeEvent, FormEvent, useRef, useState } from 'react';
 import {
   Database,
+  Download,
   History,
   Plus,
   RefreshCw,
@@ -9,6 +10,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { authFetch } from '../data/authClient';
 import {
   DATA_SOURCE_LABELS,
   DataSourceId,
@@ -68,6 +70,72 @@ export function AdminView({
   const [eqError, setEqError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [historySource, setHistorySource] = useState<DataSourceId>('compartida');
+  const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleDownloadBackup = async () => {
+    setBackupBusy('export');
+    try {
+      const res = await authFetch('/api/store/backup', {
+        method: 'GET',
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || 'No se pudo descargar el respaldo.');
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('content-disposition') || '';
+      const match = /filename="([^"]+)"/.exec(disposition);
+      const filename = match?.[1] || `meta-respaldo-bases-${new Date().toISOString().slice(0, 10)}.json.gz`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`Respaldo completo descargado (${filename}).`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Error descargando el respaldo.');
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleRestoreBackupFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBackupBusy('import');
+    try {
+      const buf = await file.arrayBuffer();
+      const isJson = file.name.toLowerCase().endsWith('.json');
+      const res = await authFetch('/api/store/restore', {
+        method: 'POST',
+        headers: {
+          'Content-Type': isJson ? 'application/json' : 'application/gzip',
+        },
+        body: buf,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        restoredBases?: string[];
+        restoredConfigs?: string[];
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudo restaurar el respaldo.');
+      }
+      const count = (data.restoredBases?.length ?? 0) + (data.restoredConfigs?.length ?? 0);
+      setNotice(
+        `Respaldo restaurado (${count} bases/configuraciones). Todos los usuarios conectados se actualizan automáticamente.`
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Error restaurando el respaldo.');
+    } finally {
+      setBackupBusy(null);
+    }
+  };
 
   const handleSaveRenta = (e: FormEvent) => {
     e.preventDefault();
@@ -151,8 +219,7 @@ export function AdminView({
         <div>
           <h1 className="text-2xl font-semibold text-[#162C56] tracking-tight">Administración</h1>
           <p className="text-sm text-slate-600 mt-1">
-            Acceso exclusivo para administradores autorizados (ttheisen@meta.com.ar y
-            licitaciones@meta.com.ar).
+            Acceso exclusivo para el rol Administrador.
           </p>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
             Base compartida:{' '}
@@ -634,6 +701,47 @@ export function AdminView({
             </table>
           </div>
         )}
+      </div>
+
+      {/* Full Server Backup & Restore Card */}
+      <div className="bg-white border border-[#D8E2EC] rounded-xl p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h3 className="text-sm font-bold text-[#162C56] flex items-center gap-2">
+            <Database className="w-4 h-4 text-[#0070B8]" aria-hidden="true" />
+            <span>Respaldo completo de bases</span>
+          </h3>
+          <p className="text-xs text-[#566885] leading-relaxed max-w-2xl">
+            Descargá una copia comprimida de todas las bases vigentes y reglas (antes o después de
+            republicar) o restaurala en un clic para sincronizar a todos los usuarios.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <input
+            ref={restoreInputRef}
+            type="file"
+            accept=".gz,.json,application/gzip,application/json"
+            className="hidden"
+            onChange={handleRestoreBackupFile}
+          />
+          <button
+            type="button"
+            disabled={backupBusy !== null}
+            onClick={handleDownloadBackup}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#162C56] hover:bg-[#0B4F8A] disabled:opacity-60 text-white rounded-md transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{backupBusy === 'export' ? 'Generando...' : 'Descargar respaldo (.gz)'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={backupBusy !== null}
+            onClick={() => restoreInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-white hover:bg-[#F0F4F8] disabled:opacity-60 text-[#162C56] border border-[#D8E2EC] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{backupBusy === 'import' ? 'Restaurando...' : 'Restaurar respaldo'}</span>
+          </button>
+        </div>
       </div>
 
       {confirmPurgeOpen && selectedSourceMeta.history.length > 1 && (

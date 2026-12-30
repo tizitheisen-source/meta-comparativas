@@ -165,12 +165,12 @@ export default function App() {
     );
   };
 
-  // Verify existing server-issued corporate session (correo + rol) on load
+  // Verify active role session on load
   useEffect(() => {
-    let cancelled = false;
+    let active = true;
     fetchCurrentSession()
       .then((serverSession) => {
-        if (cancelled) return;
+        if (!active) return;
         if (serverSession) {
           metaRepository.saveSession(serverSession);
           setSession(serverSession);
@@ -181,14 +181,19 @@ export default function App() {
           setPendingMigrationBases([]);
           setCloudOffline(false);
         }
-        setAuthReady(true);
       })
       .catch(() => {
-        if (cancelled) return;
-        setAuthReady(true);
+        if (!active) return;
+        cloudStore.resetMemoryState();
+        metaRepository.saveSession(null);
+        setSession(null);
+      })
+      .finally(() => {
+        if (active) setAuthReady(true);
       });
+
     return () => {
-      cancelled = true;
+      active = false;
     };
   }, []);
 
@@ -433,7 +438,7 @@ export default function App() {
       setPendingMigrationBases([]);
       setCloudOffline(false);
       showToast(
-        'Bases vigentes publicadas en la nube. Todos los usuarios @meta.com.ar ya las ven en tiempo real.'
+        'Bases vigentes publicadas en la nube. Todos los roles ya las ven en tiempo real.'
       );
     } catch (err) {
       reportCloudError('la migración de bases locales', err);
@@ -1520,7 +1525,7 @@ export default function App() {
               ? 'Sin conexión con el servidor compartido. Mostrando copia local temporal.'
               : cloudSyncing
                 ? 'Sincronizando cambios con todos los dispositivos...'
-                : 'Bases vigentes compartidas en tiempo real para @meta.com.ar.'}
+                : 'Bases vigentes compartidas en tiempo real para todos los roles.'}
           </p>
         </div>
       </aside>
@@ -1688,11 +1693,10 @@ export default function App() {
 
             <div className="text-right hidden xl:block leading-tight">
               <div className="text-xs font-bold text-[#162C56] truncate max-w-[190px]">
-                {session.email}
+                {session.role}
               </div>
               <div className="text-[11px] text-[#566885]">
-                {session.role}
-                {session.isAdmin ? ' · Administrador' : ' · Usuario'}
+                {session.isAdmin ? 'Administrador' : 'Usuario'}
               </div>
             </div>
 

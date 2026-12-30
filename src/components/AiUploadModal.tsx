@@ -18,7 +18,7 @@ import {
   EquivalenceRule,
   TenderRecord,
 } from '../types';
-import { getAuthHeaders } from '../data/authClient';
+import { authFetch } from '../data/authClient';
 import {
   applyEquivalence,
   cleanLaboratoryName,
@@ -347,12 +347,10 @@ export function AiUploadModal({
         payload.base64Data = base64Data;
       }
 
-      const res = await fetch('/api/ai/extract-comparativa', {
+      const res = await authFetch('/api/ai/extract-comparativa', {
         method: 'POST',
-        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          ...getAuthHeaders(),
         },
         body: JSON.stringify(payload),
       });
