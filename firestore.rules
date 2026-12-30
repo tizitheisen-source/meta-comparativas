@@ -1,0 +1,327 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Reusable Hardened Helpers ===
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedMeta() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() <= 160
+        && request.auth.token.email.lower().matches('^[^@\\s]+@meta\\.com\\.ar$');
+    }
+
+    function isAdmin() {
+      return isVerifiedMeta()
+        && request.auth.token.email.lower() in [
+          'ttheisen@meta.com.ar',
+          'licitaciones@meta.com.ar'
+        ];
+    }
+
+    function isOperationalBase(baseId) {
+      return baseId in ['compartida', 'listaPrecios', 'resumenSaldos'];
+    }
+
+    function isAdminBase(baseId) {
+      return baseId in ['osfa', 'osfaV2', 'dadse', 'cotizador', 'marcas'];
+    }
+
+    function isValidBaseIdEnum(baseId) {
+      return isOperationalBase(baseId) || isAdminBase(baseId);
+    }
+
+    function isValidConfigId(configId) {
+      return configId in ['equivalences', 'rentaMinima', 'rentaMinimaRules'];
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    // === Validation Blueprints ===
+    function isValidBasePointer(data, baseId) {
+      return isValidBaseIdEnum(baseId)
+        && data.keys().hasAll([
+          'baseId',
+          'domain',
+          'version',
+          'snapshotId',
+          'chunkIds',
+          'historyChunkIds',
+          'chunkHashes',
+          'recordCount',
+          'meta',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'baseId',
+          'domain',
+          'version',
+          'activeCargaId',
+          'snapshotId',
+          'chunkIds',
+          'historyChunkIds',
+          'chunkHashes',
+          'recordCount',
+          'meta',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ])
+        && data.baseId == baseId
+        && data.domain == 'meta.com.ar'
+        && data.version is number
+        && data.version >= 1
+        && (!('activeCargaId' in data) || data.activeCargaId == null || isValidId(data.activeCargaId))
+        && isValidId(data.snapshotId)
+        && isValidStringList(data.chunkIds, 500)
+        && isValidStringList(data.historyChunkIds, 200)
+        && isValidStringList(data.chunkHashes, 500)
+        && data.recordCount is number
+        && data.recordCount >= 0
+        && data.recordCount <= 250000
+        && data.meta is map
+        && data.meta.size() <= 20
+        && data.updatedByUid == request.auth.uid
+        && data.updatedByEmail is string
+        && data.updatedByEmail.size() <= 160
+        && data.updatedByEmail == request.auth.token.email.lower()
+        && data.updatedAt == request.time;
+    }
+
+    function isValidBaseChunk(data, baseId) {
+      return isValidBaseIdEnum(baseId)
+        && data.keys().hasAll([
+          'domain',
+          'baseId',
+          'snapshotId',
+          'kind',
+          'index',
+          'items',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'domain',
+          'baseId',
+          'snapshotId',
+          'kind',
+          'index',
+          'items',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.domain == 'meta.com.ar'
+        && data.baseId == baseId
+        && isValidId(data.snapshotId)
+        && data.kind in ['records', 'history']
+        && data.index is number
+        && data.index >= 0
+        && data.index <= 1000
+        && data.items is list
+        && data.items.size() <= 1500
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSharedConfig(data, configId) {
+      return isValidConfigId(configId)
+        && data.keys().hasAll([
+          'configId',
+          'domain',
+          'version',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId',
+          'domain',
+          'version',
+          'value',
+          'rules',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ])
+        && data.configId == configId
+        && data.domain == 'meta.com.ar'
+        && data.version is number
+        && data.version >= 1
+        && (
+          (configId == 'rentaMinima' && ('value' in data) && data.value is number && data.value >= 0 && data.value <= 0.9 && !('rules' in data))
+          || (configId != 'rentaMinima' && ('rules' in data) && data.rules is list && data.rules.size() <= 500 && (data.rules.size() == 0 || data.rules[0] is map) && !('value' in data))
+        )
+        && data.updatedByUid == request.auth.uid
+        && data.updatedByEmail is string
+        && data.updatedByEmail.size() <= 160
+        && data.updatedByEmail == request.auth.token.email.lower()
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() <= 160
+        && data.email == request.auth.token.email.lower()
+        && data.role in ['Ejecutivo', 'Licitaciones', 'Ventas', 'Comercial']
+        && data.updatedAt == request.time;
+    }
+
+    // === Shared Database Pointers ===
+    match /bases/{baseId} {
+      allow get: if isVerifiedMeta() && isValidId(baseId) && isValidBaseIdEnum(baseId);
+      allow list: if isVerifiedMeta() && existing().domain == 'meta.com.ar';
+
+      allow create: if isVerifiedMeta()
+        && isValidId(baseId)
+        && isValidBasePointer(incoming(), baseId)
+        && (isOperationalBase(baseId) || isAdmin());
+
+      allow update: if isVerifiedMeta()
+        && isValidId(baseId)
+        && isValidBasePointer(incoming(), baseId)
+        && incoming().baseId == existing().baseId
+        && incoming().domain == existing().domain
+        && incoming().version >= existing().version
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'version',
+            'activeCargaId',
+            'snapshotId',
+            'chunkIds',
+            'historyChunkIds',
+            'chunkHashes',
+            'recordCount',
+            'meta',
+            'updatedByUid',
+            'updatedByEmail',
+            'updatedAt'
+          ]))
+          || (isOperationalBase(baseId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'version',
+            'activeCargaId',
+            'snapshotId',
+            'chunkIds',
+            'historyChunkIds',
+            'chunkHashes',
+            'recordCount',
+            'meta',
+            'updatedByUid',
+            'updatedByEmail',
+            'updatedAt'
+          ]))
+        );
+
+      allow delete: if isAdmin() && isValidId(baseId) && isValidBaseIdEnum(baseId);
+
+      // === Chunk Subcollection (Records & History rowIds) ===
+      match /chunks/{chunkId} {
+        allow get: if isVerifiedMeta() && isValidId(baseId) && isValidId(chunkId);
+        allow list: if isVerifiedMeta() && existing().domain == 'meta.com.ar';
+
+        allow create: if isVerifiedMeta()
+          && isValidId(baseId)
+          && isValidId(chunkId)
+          && isValidBaseChunk(incoming(), baseId)
+          && (isOperationalBase(baseId) || isAdmin());
+
+        allow update: if isVerifiedMeta()
+          && isValidId(baseId)
+          && isValidId(chunkId)
+          && isValidBaseChunk(incoming(), baseId)
+          && incoming().baseId == existing().baseId
+          && incoming().domain == existing().domain
+          && (isOperationalBase(baseId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'snapshotId',
+            'kind',
+            'index',
+            'items',
+            'updatedByUid',
+            'updatedAt'
+          ]);
+
+        allow delete: if isAdmin() && isValidId(baseId) && isValidId(chunkId);
+      }
+    }
+
+    // === Admin-Managed Global Configuration ===
+    match /config/{configId} {
+      allow get: if isVerifiedMeta() && isValidId(configId) && isValidConfigId(configId);
+      allow list: if isVerifiedMeta() && existing().domain == 'meta.com.ar';
+
+      allow create: if isAdmin()
+        && isValidId(configId)
+        && isValidSharedConfig(incoming(), configId);
+
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && isValidSharedConfig(incoming(), configId)
+        && incoming().configId == existing().configId
+        && incoming().domain == existing().domain
+        && incoming().version >= existing().version
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version',
+          'value',
+          'rules',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(configId) && isValidConfigId(configId);
+    }
+
+    // === Owner-Isolated Corporate User Profiles ===
+    match /users/{userId} {
+      allow get: if isVerifiedMeta() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin() && existing().email.matches('^[^@\\s]+@meta\\.com\\.ar$');
+
+      allow create: if isVerifiedMeta()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId);
+
+      allow update: if isVerifiedMeta()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+  }
+}

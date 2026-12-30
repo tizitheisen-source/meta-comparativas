@@ -1,0 +1,248 @@
+{
+  "entities": {
+    "BasePointer": {
+      "title": "BasePointer",
+      "description": "Metadata and atomic active-snapshot pointer for a shared corporate database in Drogueria META.",
+      "type": "object",
+      "properties": {
+        "baseId": {
+          "type": "string",
+          "enum": [
+            "compartida",
+            "osfa",
+            "osfaV2",
+            "dadse",
+            "cotizador",
+            "marcas",
+            "listaPrecios",
+            "resumenSaldos"
+          ],
+          "description": "Logical database identifier."
+        },
+        "domain": {
+          "type": "string",
+          "enum": ["meta.com.ar"],
+          "description": "Corporate tenant domain scope."
+        },
+        "version": {
+          "type": "number",
+          "description": "Monotonic version number incremented on each publish or edit."
+        },
+        "activeCargaId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Current Vigente load ID pointer (nullable when empty)."
+        },
+        "snapshotId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for the published snapshot."
+        },
+        "chunkIds": {
+          "type": "array",
+          "description": "Ordered list of record chunk document IDs (max 500)."
+        },
+        "historyChunkIds": {
+          "type": "array",
+          "description": "Ordered list of history rowIds chunk document IDs (max 200)."
+        },
+        "chunkHashes": {
+          "type": "array",
+          "description": "Ordered content hashes parallel to chunkIds for incremental single-chunk updates (max 500)."
+        },
+        "recordCount": {
+          "type": "number",
+          "description": "Total number of records stored across record chunks."
+        },
+        "meta": {
+          "type": "object",
+          "description": "Compact metadata map (history summaries without rowIds, sheets, file metadata)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the last writer."
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[^@\\s]+@meta\\.com\\.ar$",
+          "description": "Verified @meta.com.ar email of the last writer."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last publish."
+        }
+      },
+      "required": [
+        "baseId",
+        "domain",
+        "version",
+        "snapshotId",
+        "chunkIds",
+        "historyChunkIds",
+        "chunkHashes",
+        "recordCount",
+        "meta",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedAt"
+      ]
+    },
+    "BaseChunk": {
+      "title": "BaseChunk",
+      "description": "Bounded slice of native records or history rowIds stored under a BasePointer to stay well under the 1 MiB Firestore document limit.",
+      "type": "object",
+      "properties": {
+        "domain": {
+          "type": "string",
+          "enum": ["meta.com.ar"]
+        },
+        "baseId": {
+          "type": "string",
+          "enum": [
+            "compartida",
+            "osfa",
+            "osfaV2",
+            "dadse",
+            "cotizador",
+            "marcas",
+            "listaPrecios",
+            "resumenSaldos"
+          ]
+        },
+        "snapshotId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["records", "history"]
+        },
+        "index": {
+          "type": "number"
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded array of native record maps or history rowIds slices (max 1500)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "domain",
+        "baseId",
+        "snapshotId",
+        "kind",
+        "index",
+        "items",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
+    "SharedConfig": {
+      "title": "SharedConfig",
+      "description": "Admin-managed global configuration (equivalences, rentaMinima, rentaMinimaRules).",
+      "type": "object",
+      "properties": {
+        "configId": {
+          "type": "string",
+          "enum": ["equivalences", "rentaMinima", "rentaMinimaRules"]
+        },
+        "domain": {
+          "type": "string",
+          "enum": ["meta.com.ar"]
+        },
+        "version": {
+          "type": "number"
+        },
+        "value": {
+          "type": "number",
+          "description": "Global numeric profitability floor (for rentaMinima)."
+        },
+        "rules": {
+          "type": "array",
+          "description": "Equivalence or profitability rules array (max 500)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[^@\\s]+@meta\\.com\\.ar$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "configId",
+        "domain",
+        "version",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private corporate user preference profile isolated per Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[^@\\s]+@meta\\.com\\.ar$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Ejecutivo", "Licitaciones", "Ventas", "Comercial"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/bases/{baseId}": {
+      "schema": { "$ref": "#/entities/BasePointer" },
+      "description": "Active pointer and metadata for each shared database."
+    },
+    "/bases/{baseId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/BaseChunk" },
+      "description": "Bounded native record and history-ID chunks belonging to a base."
+    },
+    "/config/{configId}": {
+      "schema": { "$ref": "#/entities/SharedConfig" },
+      "description": "Admin-managed equivalences and minimum profitability rules."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated corporate user profile storing selected role."
+    }
+  }
+}

@@ -1,0 +1,139 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Space Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --color-meta-navy: #162C56;
+  --color-meta-navy-dark: #0F1E3D;
+  --color-meta-navy-light: #0B4F8A;
+  --color-meta-accent: #0070B8;
+  --color-meta-accent-dark: #0B4F8A;
+  --color-meta-green: #82C31A;
+  --color-meta-olive: #3A5E3B;
+  --color-meta-border: #D8E2EC;
+  --color-meta-canvas: #F0F4F8;
+}
+
+@layer base {
+  html, body {
+    font-family: var(--font-sans);
+    background-color: #F0F4F8;
+    color: #162C56;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.meta-label {
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-weight: 700;
+}
+
+/* Smooth crisp scrollbar for dense tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #EBF0F6;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #C4D2E2;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #8EA4BE;
+}
+
+/* === PRINT STYLES A4 PORTRAIT === */
+@page {
+  size: A4 portrait;
+  margin: 12mm;
+}
+
+@media print {
+  html, body {
+    background: #FFFFFF !important;
+    color: #162C56 !important;
+    font-size: 9pt !important;
+    line-height: 1.35 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    box-shadow: none !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-page-break {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  .print-table-wrapper {
+    overflow: visible !important;
+    max-width: 100% !important;
+  }
+
+  table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    font-size: 7.5pt !important;
+    table-layout: auto !important;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+
+  tfoot {
+    display: table-footer-group !important;
+  }
+
+  tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  th, td {
+    padding: 4px 5px !important;
+    word-wrap: break-word !important;
+  }
+
+  .print-screen-only {
+    display: none !important;
+  }
+
+  .print-only-block {
+    display: block !important;
+  }
+
+  .recharts-responsive-container {
+    min-width: 0 !important;
+    width: 100% !important;
+  }
+}
+
+@media screen {
+  .print-only-block {
+    display: none !important;
+  }
+}
